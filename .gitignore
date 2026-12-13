@@ -1,0 +1,29 @@
+# Local inputs, build products, SDKs, profiling data and saves
+/.toolchain/
+/.webport/
+/game files/
+/build/
+/dist/
+/Saved/
+**/target/
+*.sav
+*.savegame
+*.pak
+*.ucas
+*.utoc
+*.uasset
+*.uexp
+*.exe
+*.dll
+*.pdb
+*.wasm
+*.wasm.*
+*.o
+*.dSYM/
+*.log
+
+# Local configuration and desktop metadata
+.env
+.env.*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+build="$root/.webport/build"
+cli="$root/uewasm/rustlift/target/release/uewasm-cli"
+export UEWASM_HOME="$root/uewasm"
+
+case ${1:-} in
+  tools)
+    if [[ -x "$root/.toolchain/cargo/bin/cargo" ]]; then
+      export CARGO_HOME="$root/.toolchain/cargo" RUSTUP_HOME="$root/.toolchain/rustup"
+      export PATH="$CARGO_HOME/bin:$PATH"
+    fi
+    exec cargo build --locked --release --manifest-path "$UEWASM_HOME/rustlift/Cargo.toml"
+    ;;
+  build|serve|test|coverage) action=$1; shift ;;
+  *) printf 'Usage: bash webport {tools|build [install-directory]|serve [port]|test [seconds]|coverage}\n' >&2; exit 2 ;;
+esac
+
+if [[ ! -x "$cli" ]]; then
+  printf 'Build the UEWASM CLI and companion tools with ./webport tools first.\n' >&2
+  exit 1
+fi
+
+case $action in
+  build)
+    install=${1:-"$root/.webport/input"}
+    if [[ ! -d "$install" ]]; then
+      printf 'Pass the path to your Windows installation with ./webport build "/path/to/ASTRONEER".\n' >&2
+      exit 1
+    fi
+    install=$(cd -- "$install" && pwd)
+    exe="$install/Astro/Binaries/Win64/Astro-Win64-Shipping.exe"
+    if [[ ! -f "$exe" ]]; then
+      printf 'Shipping executable missing from %s\n' "$install" >&2
+      exit 1
+    fi
+    if [[ -z ${SystemRoot:-} && -f "$root/.toolchain/win-sdk/System32/ucrtbase.dll" ]]; then
+      export SystemRoot="$root/.toolchain/win-sdk"
+    fi
+    if [[ -z ${EMSDK:-} && -d "$root/.toolchain/emsdk" ]]; then
+      export EMSDK="$root/.toolchain/emsdk"
+    fi
+    exec "$cli" recomp "$exe" -o "$build" -y --progress \
+      --renderer webgpu --threads real --opt=-O2 --mem-mb 3072 \
+      --resolution "${WEBPORT_RESOLUTION:-native}" --quality low --steam offline --epic off
+    ;;
+  coverage)
+    exec "$cli" coverage "$build"
+    ;;
+  serve|test)
+    if [[ ! -f "$build/web/index.html" ]]; then
+      printf 'No browser package exists yet. Run bash webport build.\n' >&2
+      exit 1
+    fi
+    if [[ $action == serve ]]; then
+      exec "$cli" serve "$build/web" --host 127.0.0.1 --port "${1:-8080}"
+    fi
+    if [[ $(uname -s) == Darwin ]]; then
+      export UEWASM_BROWSER="${UEWASM_BROWSER:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+    fi
+    exec "$cli" test "$build/web" --seconds "${1:-90}" --report "$root/.webport/browser-report"
+    ;;
+esac
