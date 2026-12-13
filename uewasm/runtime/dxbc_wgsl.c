@@ -1608,10 +1608,23 @@ int dxbc_to_wgsl_ex(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxW
         } else if (s->buffer && s->fmt && !s->raw && !s->structured) {
             Str b = { 0 };
             int bpe = buf_unpack(s->fmt, &b);
-            sp(&g, "@group(%d) @binding(%d) var<storage, read> t%d: array<u32>;\n", rgrp, 16 + i, i);
-            sp(&g, "fn uew_tn%d() -> u32 { return arrayLength(&t%d) * 4u / %du; }\n", i, i, bpe);
+            /* For 8- and 16-byte elements the WGSL vector stride matches the
+               D3D view exactly. One load also needs just one bounds check.
+               Keep three-word, packed and merged resources on their own paths. */
+            int vector = bpe == 8 || bpe == 16;
+            if (vector) {
+                sp(&g, "@group(%d) @binding(%d) var<storage, read> t%d: array<vec%d<u32>>;\n", rgrp, 16 + i, i, bpe / 4);
+                sp(&g, "fn uew_tn%d() -> u32 { return arrayLength(&t%d); }\n", i, i);
+            } else {
+                sp(&g, "@group(%d) @binding(%d) var<storage, read> t%d: array<u32>;\n", rgrp, 16 + i, i);
+                sp(&g, "fn uew_tn%d() -> u32 { return arrayLength(&t%d) * 4u / %du; }\n", i, i, bpe);
+            }
             sp(&g, "fn uew_tb%d(i: u32) -> vec4<u32> { if (i >= uew_tn%d()) { return vec4<u32>(0u); } ", i, i);
-            if (bpe >= 4) {
+            if (vector) {
+                sp(&g, "let words = t%d[i]; let w0 = words.x; let w1 = words.y;", i);
+                if (bpe == 16) sp(&g, " let w2 = words.z; let w3 = words.w;");
+                else sp(&g, " let w2 = 0u; let w3 = 0u;");
+            } else if (bpe >= 4) {
                 sp(&g, "let b = i * %du;", bpe / 4);
                 for (int k = 0; k < 4; k++) {
                     if (k < bpe / 4) sp(&g, " let w%d = t%d[b + %du];", k, i, k);

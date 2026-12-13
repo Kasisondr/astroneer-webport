@@ -364,9 +364,9 @@ addToLibrary({
 },
   uew_rf_read_cached__proxy: 'sync',
   uew_rf_read_cached__deps: ['$UTF8ToString', '$stringToNewUTF8'],
-  uew_rf_read_cached__sig: 'iidip',
-  uew_rf_read_cached: function (id, off, len, dst) {
-    return Module.uewFiles.readCached(id, off, len, dst);
+  uew_rf_read_cached__sig: 'iidipi',
+  uew_rf_read_cached: function (id, off, len, dst, finish) {
+    return Module.uewFiles.readCached(id, off, len, dst, finish);
 },
   uew_rf_start__proxy: 'sync',
   uew_rf_start__deps: ['$UTF8ToString', '$stringToNewUTF8'],

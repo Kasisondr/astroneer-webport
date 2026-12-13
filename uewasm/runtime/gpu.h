@@ -49,15 +49,17 @@ typedef struct GpuLayout {
     struct { char semantic[32]; uint32_t index, format, slot, offset, per_instance, step; } el[32];
     GpuShader* vs_sig;
     void* backend;
-    uint32_t vertex_slots, instance_step[16];
+    uint32_t instance_step[16];
 } GpuLayout;
 
 typedef struct GpuViewport { float x, y, w, h, minz, maxz; } GpuViewport;
 
 typedef struct GpuCtx {
     GpuShader* sh[SH_COUNT];
-    GpuRes* cb[SH_COUNT][14];
-    uint32_t cb_first[SH_COUNT][14], cb_num[SH_COUNT][14];
+    /* The API binds 14 slots, but shader reflection covers 16. The two
+       unbound slots remain zero instead of indexing into another stage. */
+    GpuRes* cb[SH_COUNT][16];
+    uint32_t cb_first[SH_COUNT][16], cb_num[SH_COUNT][16];
     GpuView* srv[SH_COUNT][128];
     GpuState* samp[SH_COUNT][16];
     uint64_t srv_revision[SH_COUNT], sampler_revision[SH_COUNT];

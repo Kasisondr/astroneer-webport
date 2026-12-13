@@ -4,7 +4,7 @@
   if (typeof ENVIRONMENT_IS_PTHREAD != "undefined" && ENVIRONMENT_IS_PTHREAD) return;   // page-side only; worker threads skip it
   const BLOCK = 1 << 20;
   const F = Module.uewFiles = {
-    base: Module.uewDataUrl || "data/", part: 16 << 20, cacheMax: (+new URLSearchParams(location.search).get("cachemb") || Module.uewCacheMB || 640) << 20,
+    base: Module.uewDataUrl || "data/", part: 16 << 20, cacheMax: Math.max(1, +new URLSearchParams(location.search).get("cachemb") || Module.uewCacheMB || 640) * BLOCK,
     files: [], byPath: new Map(), dirs: new Map(), cache: new Map(), cacheBytes: 0, pending: new Map(), next: new Map(),
     fetched: 0,
   };
@@ -62,6 +62,19 @@
   // ?cachetrace=1: every block the game reads (its key) and every block that arrives (-key-1), in order, to replay
   // against other cache sizes and policies offline
   const TR = F.trace = new URLSearchParams(location.search).get("cachetrace") ? [] : null;
+  // A suspended reader waits for the *whole* range. Keep its blocks until
+  // that reader resumes, even if the read is larger than the cache or overlaps
+  // a download on another carrier. Speculative reads are never pinned.
+  const readers = new Map();
+  const trim = () => {
+    if (F.cacheBytes <= F.cacheMax) return;
+    for (const [k, buf] of F.cache) {
+      if (readers.has(k)) continue;
+      F.cache.delete(k);
+      F.cacheBytes -= buf.byteLength;
+      if (F.cacheBytes <= F.cacheMax) break;
+    }
+  };
   const put = (k, buf) => {
     if (F.cache.has(k)) return;
     if (TR) TR.push(-k - 1);
@@ -69,11 +82,7 @@
     if (F.seen.has(k)) F.refetched += buf.byteLength; else F.seen.add(k);
     F.cache.set(k, buf);
     F.cacheBytes += buf.byteLength;
-    while (F.cacheBytes > F.cacheMax) {
-      const [k0, v0] = F.cache.entries().next().value;
-      F.cache.delete(k0);
-      F.cacheBytes -= v0.byteLength;
-    }
+    trim();
   };
   const name = (id, part) => part ? `${id}.${part}` : `${id}`;
   const url = (id, part) => F.base + name(id, part);
@@ -235,12 +244,16 @@
   // The next boot fetches them a window ahead of the game (starting while the wasm is still compiling).
   const T = { key: "", seen: new Set(), order: [], rec: true, plan: [], pos: 0, q: [], qset: new Set() };
   const pump = () => {
-    while (T.pos < T.plan.length && T.q.length < 160) {
+    const window = Math.min(160, Math.floor(F.cacheMax / (2 * BLOCK)));
+    while (T.pos < T.plan.length && T.q.length < window) {
       const [id, b0, n] = T.plan[T.pos++];
-      if (!F.files[id]) continue;
+      if (!F.files[id] || F.files[id].stub) continue;
       const last = Math.floor((F.files[id].size - 1) / BLOCK), b1 = Math.min(last, b0 + n - 1);
-      blocks(id, b0, b1);
-      for (let b = b0; b <= b1; b++) { const k = key(id, b); if (!T.qset.has(k)) { T.qset.add(k); T.q.push(k); } }
+      // Bound the leading run as well, notably the initial executable image.
+      const end = Math.min(b1, b0 + window - T.q.length - 1);
+      if (end < b1) T.plan[--T.pos] = [id, end + 1, b1 - end];
+      blocks(id, b0, end);
+      for (let b = b0; b <= end; b++) { const k = key(id, b); if (!T.qset.has(k)) { T.qset.add(k); T.q.push(k); } }
     }
   };
   const touch = (id, b0, b1) => {
@@ -270,7 +283,7 @@
     try { saved = localStorage.getItem(T.key) || ""; } catch (e) {}
     // the game image is read whole at startup: fetch it now, alongside the code download and compile
     const img = !E && F.byPath.get("/image.bin");
-    if (img && !saved) blocks(img.id, 0, Math.floor((img.size - 1) / BLOCK));
+    if (img && !saved && !img.stub) blocks(img.id, 0, Math.floor((Math.min(img.size, F.cacheMax) - 1) / BLOCK));
     T.plan = saved && !E ? saved.split(",").map(r => r.split(":").map(Number)) : [];
     pump();
     const t = setInterval(() => { if ((Module.uewPresents | 0) >= 300) { clearInterval(t); save(); } }, 1000);
@@ -286,14 +299,28 @@
     return done;
   };
 
-  F.readCached = (id, off, len, dst) => {
+  F.readCached = (id, off, len, dst, finish) => {
     if (!len) return 0;
+    // Stubs are defined as all zeros. Large executable placeholders can be
+    // copied directly without allocating and caching hundreds of zero blocks.
+    if (F.files[id].stub && !finish) {
+      HEAPU8.fill(0, dst, dst + len);
+      return len;
+    }
     const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK), bufs = [];
     for (let b = b0; b <= b1; b++) {
-      const v = get(key(id, b));
-      if (!v) return -1;
-      bufs.push(v);
+      const k = key(id, b);
+      const v = get(k);
+      if (finish) {
+        const count = readers.get(k);
+        if (count > 1) readers.set(k, count - 1);
+        else readers.delete(k);
+      }
+      if (v) bufs.push(v);
+      else if (!finish) return -1;
     }
+    if (finish) trim();
+    if (bufs.length !== b1 - b0 + 1) return -1;
     touch(id, b0, b1);
     ahead(id, off, len);
     return copy(bufs, b0, off, len, dst);
@@ -303,9 +330,15 @@
   F.failed = new Set();
   F.start = (id, off, len) => {
     const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
-    // a miss in a big file (pak reads hop around): the blocks after it usually follow soon, fetch them in the same request
+    for (let b = b0; b <= b1; b++) {
+      const k = key(id, b);
+      readers.set(k, (readers.get(k) || 0) + 1);
+    }
+    // Keep sequential read-ahead, without evicting seven other blocks on a
+    // random seek into a large package when the cache is small.
     const last = Math.floor((F.files[id].size - 1) / BLOCK);
-    blocks(id, b0, Math.min(last, b1 + 7));
+    const extra = F.cacheMax >= 256 * BLOCK || F.next.get(id) === off ? 7 : 0;
+    blocks(id, b0, Math.min(last, b1 + extra));
     touch(id, b0, b1);
     ahead(id, off, len);
   };

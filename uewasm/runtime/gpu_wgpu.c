@@ -340,7 +340,7 @@ typedef struct PipeKey {
     uint8_t topology, strip32, ds_ro, pad;
 } PipeKey;
 
-typedef struct Pipe { struct Pipe* next; PipeKey k; uint64_t h; int id; } Pipe;
+typedef struct Pipe { struct Pipe* next; PipeKey k; uint64_t h; int id; uint32_t vertex_slots; } Pipe;
 
 static Program* programs[1024];
 static Pipe* pipes[1024];
@@ -420,16 +420,6 @@ static void ring_flush(void)
 static uint64_t st_shadow_bytes, st_reflected;
 static int dbg_flag(const char* n, int* v) { if (*v < 0) *v = host_query_flag(n); return *v; }
 static int no_dmemo = -1, no_rcache = -1, no_ringkeep = -1, full_dmask = -1, ring_reset = -1;
-/* a copy made in the ring's current lap is still there (nothing is overwritten until the wrap, which submits first).
-   Copies from the previous lap are not reused even where the write head hasn't reached them yet: a draw recorded now
-   would only run after later writes in the same submission may have passed over them. */
-static int ring_live(uint32_t gen, uint32_t off)
-{
-    (void)off;
-    if (dbg_flag("noringkeep", &no_ringkeep)) return 0;
-    return gen == ring_gen;
-}
-
 static uint64_t st_bg_rc, st_cb_same, st_ring_bytes, st_cb_hit, st_cb_miss, st_cb_dedup, st_gs, st_static, st_bg_memo, st_bg_hash, st_bg_new, st_ind, st_iid_ind, st_iid_lost;
 static uint32_t ring_put(const void* p, uint32_t n, uint32_t pad_to)
 {
@@ -1025,7 +1015,10 @@ static Variant* variant_ex(GpuShader* s, const uint32_t depth[8], const DxSig* v
     uint64_t key = 0x9E3779B97F4A7C15ull * (uint64_t)(use_interp + 1);
     if (uav_fmt) for (int i = 0; i < 8; i++) if (uav_fmt[i]) key = (key ^ (uint64_t)(uintptr_t)uav_fmt[i] ^ (uint64_t)i << 56) * 0x100000001B3ull;
     if (interp) for (int i = 0; i < 32; i++) if (interp[i]) key = (key ^ (uint64_t)(i << 8 | interp[i])) * 0x100000001B3ull;
-    if (bf) for (int i = 0; i < 128; i++) if (bf[i]) key = (key ^ ((uint64_t)i << 40 | bf[i])) * 0x100000001B3ull;
+    if (bf) for (int k = 0; k < w->nsrv; k++) {
+        int i = w->srv_ix[k];
+        if (bf[i]) key = (key ^ ((uint64_t)i << 40 | bf[i])) * 0x100000001B3ull;
+    }
     for (Variant* v = w->vars; v; v = v->next)
         if (v->vkey == key && v->sig == sh && !memcmp(v->depth, depth, 32)) return v->failed ? NULL : v;
     Variant* v = calloc(1, sizeof *v);
@@ -1073,6 +1066,8 @@ static uint32_t buf_fmts(GpuCtx* c, int stage, uint8_t f[128])
         int bpe = dxbc_wgsl_buf_bpe((int)v->format);
         WView* vw = V(v);
         if (!bpe || !vw || ((uint64_t)vw->first_elem * (uint32_t)bpe) & 255) continue;
+        /* Native vector loads require at least one complete element. */
+        if ((bpe == 8 || bpe == 16) && ((uint64_t)vw->first_elem + 1) * bpe > v->res->width) continue;
         f[i] = (uint8_t)v->format;
         h = (h ^ (uint32_t)(i << 8 | f[i])) * 16777619u;
     }
@@ -1737,57 +1732,63 @@ static int res_group(GpuCtx* c, Program* p, Variant* v, int stage, int group)
     return res_group_ex(c, p, v, stage, group, NULL, 0, 0);
 }
 
+/* The table indexes only a candidate. Compare every byte before sharing it. */
+static inline unsigned cb_slot(const uint8_t* src, uint32_t len, uint32_t want)
+{
+    return (unsigned)(fnv(src, len < 64 ? len : 64, ((uint64_t)want << 32) | len) >> 50);
+}
+
 static int cb_offsets(GpuCtx* c, Program* p, Variant* v, int stage, int s, int32_t* out)
 {
-    int n = 0;
-    for (int k = 0; k < p->ncb[s]; k++) {
+    static struct { uint32_t gen, off, want, have; } seen[16384];
+    int n = p->ncb[s];
+    int keep = !dbg_flag("noringkeep", &no_ringkeep);
+    for (int k = 0; k < n; k++) {
         int i = p->cb_slots[s][k];
         uint32_t want = (uint32_t)v->w.cb_size[i] * 16;
         GpuRes* r = c->cb[stage][i];
         uint32_t first = c->cb_first[stage][i] * 16, have = 0;
         const uint8_t* src = NULL;
-        if (r && r->backing) {
+        if (r && r->backing && r->width > first && r->backing < MEM_SIZE && r->width <= MEM_SIZE - r->backing) {
             src = G2H(r->backing) + first;
-            have = r->width > first ? r->width - first : 0;
-            if (c->cb_num[stage][i] && c->cb_num[stage][i] * 16 < have) have = c->cb_num[stage][i] * 16;
+            have = r->width - first;
+            uint32_t limit = c->cb_num[stage][i] * 16;
+            if (limit && limit < have) have = limit;
+            if (have > want) have = want;
         }
-        if (have > want) have = want;
-        WTex* t = r ? T(r) : NULL;
-        if (t && ring_live(t->cb_serial, t->cb_off) && t->cb_version == t->version && t->cb_first == first && t->cb_size == want && t->cb_bytes == have) {
-            out[n++] = (int32_t)t->cb_off;
-            st_cb_hit++;
-            continue;
-        }
-        /* rewritten with the same contents (engines refresh constants that did not change): keep the copy from this frame,
-           which also keeps the dynamic offset, so the browser does not rebind */
-        if (t && src && ring_live(t->cb_serial, t->cb_off) && t->cb_first == first && t->cb_size == want && t->cb_bytes == have && !memcmp(src, ring + t->cb_off, have)) {
-            t->cb_version = t->version;
-            out[n++] = (int32_t)t->cb_off;
-            st_cb_same++;
-            continue;
-        }
-        /* the same contents already copied this frame from another buffer (per-draw constants often repeat): reuse that
-           copy. Found by the size and first bytes, then compared whole */
-        if (src && have) {
-            static struct { uint64_t key; uint32_t gen, off, want, have; } seen[4096];
-            uint64_t key = fnv(src, have < 64 ? have : 64, ((uint64_t)want << 32) | have);
-            uint32_t slot = (uint32_t)(key >> 52) & 4095;
-            if (seen[slot].key == key && seen[slot].want == want && seen[slot].have == have && ring_live(seen[slot].gen, seen[slot].off)
-                && !memcmp(src, ring + seen[slot].off, have)) {
-                out[n++] = (int32_t)seen[slot].off;
-                st_cb_dedup++;
-                if (t) { t->cb_serial = seen[slot].gen; t->cb_version = t->version; t->cb_first = first; t->cb_size = want; t->cb_bytes = have; t->cb_off = seen[slot].off; }
+        WTex* t = T(r);
+        if (keep && t && t->cb_serial == ring_gen && t->cb_first == first && t->cb_size == want && t->cb_bytes == have) {
+            if (t->cb_version == t->version) {
+                out[k] = (int32_t)t->cb_off;
+                st_cb_hit++;
                 continue;
             }
-            st_cb_miss++;
-            out[n++] = (int32_t)ring_put(src, have, want);
-            seen[slot].key = key; seen[slot].gen = ring_gen; seen[slot].off = (uint32_t)out[n - 1]; seen[slot].want = want; seen[slot].have = have;
-            if (t) { t->cb_serial = ring_gen; t->cb_version = t->version; t->cb_first = first; t->cb_size = want; t->cb_bytes = have; t->cb_off = (uint32_t)out[n - 1]; }
-            continue;
+            if (src && !memcmp(src, ring + t->cb_off, have)) {
+                t->cb_version = t->version;
+                out[k] = (int32_t)t->cb_off;
+                st_cb_same++;
+                continue;
+            }
         }
-        st_cb_miss++;
-        out[n++] = (int32_t)ring_put(src, have, want);
-        if (t) { t->cb_serial = ring_gen; t->cb_version = t->version; t->cb_first = first; t->cb_size = want; t->cb_bytes = have; t->cb_off = (uint32_t)out[n - 1]; }
+        unsigned slot = have ? cb_slot(src, have, want) : 0;
+        uint32_t off;
+        if (keep && have && seen[slot].gen == ring_gen && seen[slot].want == want &&
+            seen[slot].have == have && !memcmp(src, ring + seen[slot].off, have)) {
+            off = seen[slot].off;
+            st_cb_dedup++;
+        } else {
+            off = ring_put(src, have, want);
+            st_cb_miss++;
+            if (have) {
+                seen[slot].gen = ring_gen; seen[slot].off = off;
+                seen[slot].want = want; seen[slot].have = have;
+            }
+        }
+        if (t) {
+            t->cb_serial = ring_gen; t->cb_version = t->version;
+            t->cb_first = first; t->cb_size = want; t->cb_bytes = have; t->cb_off = off;
+        }
+        out[k] = (int32_t)off;
     }
     return n;
 }
@@ -1964,11 +1965,11 @@ static void depth_state(Buf* b, GpuCtx* c, const char* fmt, int has_stencil, int
     bp(b, "}");
 }
 
-static int render_pipeline(GpuCtx* c, Program* p, PipeKey* k)
+static Pipe* render_pipeline(GpuCtx* c, Program* p, PipeKey* k)
 {
     uint64_t h = fnv(k, sizeof *k, 0xcbf29ce484222325ull);
     Pipe** slot = &pipes[h & 1023];
-    for (Pipe* e = *slot; e; e = e->next) if (e->h == h && !memcmp(&e->k, k, sizeof *k)) return e->id;
+    for (Pipe* e = *slot; e; e = e->next) if (e->h == h && !memcmp(&e->k, k, sizeof *k)) return e;
     /* ?pipedebug=1: for a new pipeline, which key fields differ from the closest one already made (a field that keeps
        changing for the same shaders means pipelines are rebuilt every frame) */
     static int pdbg = -1, pdbg_n;
@@ -2011,6 +2012,9 @@ static int render_pipeline(GpuCtx* c, Program* p, PipeKey* k)
         if (!reads_xy) bp(&b, ",\"volumeAtlas\":true");
     }
     bp(&b, ",\"buffers\":[");
+    /* The input layout can contain attributes unused by this shader.
+       Cache the final slot mask after matching semantics and strides. */
+    uint32_t vertex_slots = 0;
     GpuLayout* l = p->kind == 2 ? NULL : c->layout;
     int maxslot = -1;
     if (l) for (uint32_t i = 0; i < l->count; i++) if ((int)l->el[i].slot > maxslot && l->el[i].slot < 16) maxslot = (int)l->el[i].slot;
@@ -2035,6 +2039,7 @@ static int render_pipeline(GpuCtx* c, Program* p, PipeKey* k)
             bp(&a, "%s{\"format\":\"%s\",\"offset\":%u,\"shaderLocation\":%d}", any ? "," : "", vf, off, loc);
             any = 1;
         }
+        if (any) vertex_slots |= 1u << s;
         if (any) bp(&b, "%s{\"arrayStride\":%u,\"stepMode\":\"%s\",\"attributes\":[%s]}", s ? "," : "", k->stride[s], inst ? "instance" : "vertex", a.p);
         else bp(&b, "%snull", s ? "," : "");
         free(a.p);
@@ -2087,9 +2092,10 @@ static int render_pipeline(GpuCtx* c, Program* p, PipeKey* k)
     e->k = *k;
     e->h = h;
     e->id = id;
+    e->vertex_slots = vertex_slots;
     e->next = *slot;
     *slot = e;
-    return id;
+    return e;
 }
 
 /* which bound shader resources are depth textures: only the slots the stage's shader reads matter */
@@ -2711,7 +2717,7 @@ static void gs_draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vert
     k.prog = rp;
     key_targets(c, &k);
     k.topology = 4;
-    int rpipe = render_pipeline(c, rp, &k);
+    int rpipe = render_pipeline(c, rp, &k)->id;
     if (!rpipe) DROP(4);
     /* wait for both pipelines like any draw: a layered draw is often made once (a LUT, a volume's first fill) */
     wait_pipe(g->pipe);
@@ -2845,7 +2851,7 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
         GpuRes* dsres;
         uint32_t dsfmt, dsro, dsview, stride[16], sample_mask, topology, strip32, vbf, pbf;
     } dk, last_dk;
-    static struct { int valid; Variant *vs, *ps; Program* p; int pipe; } dmemo;
+    static struct { int valid; Variant *vs, *ps; Program* p; Pipe* pipe; } dmemo;
     memset(&dk, 0, sizeof dk);
     dk.vs = c->sh[SH_VS]; dk.ps = c->sh[SH_PS];
     memcpy(dk.vdm, vertex->mask, sizeof dk.vdm);
@@ -2865,7 +2871,7 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
     dk.pbf = fragment ? fragment->hash : 0;
     Variant *vs, *ps = NULL;
     Program* p;
-    int pipe;
+    Pipe* pipe;
     uint32_t w, h;
     if (!dbg_flag("nodrawmemo", &no_dmemo) && dmemo.valid && !memcmp(&dk, &last_dk, sizeof dk)) {
         vs = dmemo.vs; ps = dmemo.ps; p = dmemo.p; pipe = dmemo.pipe;
@@ -2895,17 +2901,17 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
         k.topology = (uint8_t)c->topology;
         k.strip32 = c->ib_format == 42;
         pipe = render_pipeline(c, p, &k);
-        if (!pipe) DROP(4);
-        wait_pipe(pipe);
+        if (!pipe->id) DROP(4);
+        wait_pipe(pipe->id);
         last_dk = dk;
         dmemo.valid = 1; dmemo.vs = vs; dmemo.ps = ps; dmemo.p = p; dmemo.pipe = pipe;
     }
     int n = 0;
-    pk[n++] = pipe;
+    pk[n++] = pipe->id;
     n = put_groups(c, p, vs, ps, n);
     int nvb = 0, at = n++;
     static const uint32_t no_instances[16];
-    uint32_t want_vb = c->layout ? c->layout->vertex_slots : 0;
+    uint32_t want_vb = pipe->vertex_slots;
     const uint32_t* inst_step = c->layout ? c->layout->instance_step : no_instances;
     sync_lazy(c, count, first, base_vertex, instances, first_instance, indexed, indirect, want_vb, inst_step);
     /* D3D's SV_InstanceID starts at 0 whatever the start instance; WebGPU's instance_index doesn't. So the start
@@ -3240,7 +3246,6 @@ static void layout_create(GpuLayout* l)
     for (uint32_t i = 0; i < l->count; i++) {
         uint32_t slot = l->el[i].slot;
         if (slot >= 16) continue;
-        l->vertex_slots |= 1u << slot;
         if (l->el[i].per_instance) l->instance_step[slot] = l->el[i].step ? l->el[i].step : 1;
     }
 }

@@ -15,7 +15,7 @@
 EM_JS_DEPS(uew_remote, "$stringToNewUTF8,$UTF8ToString");
 int uew_rf_find(const char* path, double* size, double* mtime);
 char* uew_rf_list(const char* path);
-int uew_rf_read_cached(int id, double off, int len, uint8_t* dst);
+int uew_rf_read_cached(int id, double off, int len, uint8_t* dst, int finish);
 EM_ASYNC_JS(int, uew_rf_read, (int id, double off, int len, uint8_t* dst), {
     // dst: a BigInt in a 64-bit (memory64) module; read() takes a plain, non-negative byte address
     return await Module.uewFiles.read(id, off, len, typeof dst == "bigint" ? Number(dst) : dst >>> 0);
@@ -32,7 +32,8 @@ static ssize_t rf_read(void* p, char* buf, size_t n)
     RFile* f = p;
     if (f->pos >= f->size) return 0;
     if (n > f->size - f->pos) n = (size_t)(f->size - f->pos);
-    int r = uew_rf_read_cached(f->id, (double)f->pos, (int)n, (uint8_t*)buf);
+    const double off = (double)f->pos;
+    int r = uew_rf_read_cached(f->id, off, (int)n, (uint8_t*)buf, 0);
     if (r < 0 && n) {
         /* only this thread waits for the download; the others keep running */
         GThread* t = sched_current();
@@ -41,7 +42,7 @@ static ssize_t rf_read(void* p, char* buf, size_t n)
         t->block_b = f->pos;
         t->block_n = (uint32_t)n;
         sched_block_ext(sched_current_cpu(), rf_ready, ~0ull);
-        r = uew_rf_read_cached(f->id, (double)f->pos, (int)n, (uint8_t*)buf);
+        r = uew_rf_read_cached(f->id, off, (int)n, (uint8_t*)buf, 1);
     }
 #ifdef UEW_THREADS
     /* the waiting read runs in the page's file cache, which only the page's thread can reach */

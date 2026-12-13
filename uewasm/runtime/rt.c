@@ -776,6 +776,8 @@ static void ic_fill(IC* ic, uint64_t t, GuestFn f)
 {
 #ifdef UEW_THREADS
     /* filled once: claim the empty cache (IC_INIT) first, so no reader sees a target with another site's function */
+    // A polymorphic call site that already has a target cannot be claimed.
+    if (__atomic_load_n((uint64_t*)&ic->a, __ATOMIC_RELAXED) != ~0ull) return;
     uint64_t z = ~0ull;
     if (!__atomic_compare_exchange_n((uint64_t*)&ic->a, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
     ic->f = f;
@@ -806,10 +808,13 @@ void rt_call_ic(CPU* c, uint64_t t, IC* ic)
         c->ic_depth--;
         return;
     }
-#ifndef UEW_THREADS
-    /* system calls straight from the call site (with real threads they go through rt_call, which takes the lock) */
+    /* The dynamic entries take the same lock as rt_call. Keep the 32-bit ABI
+       and stack diagnostics on the full dispatch path. */
+#ifndef UEW_STACKCHECK
     if (!RT_G32 && t >= DYN_BASE && t < DYN_BASE + 8ull * ndyn && (t - DYN_BASE) / 8 < DYN_TRAMPS)
         ic_fill(ic, t, dyn_tramp[(t - DYN_BASE) / 8]);
+#endif
+#ifndef UEW_THREADS
     /* imported functions: cache the wrapper unless calls are being logged */
     if (!RT_G32 && t >= THUNK_BASE && t < THUNK_BASE + 8ull * rt_thunk_count && rt_thunks[(t - THUNK_BASE) / 8].call)
         ic_fill(ic, t, rt_thunks[(t - THUNK_BASE) / 8].call);

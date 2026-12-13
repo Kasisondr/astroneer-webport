@@ -12,3 +12,14 @@ cc=${CC:-cc}
 for script in "$runtime"/web/*.js; do node --check "$script"; done
 bash -n ./webport
 node tests/draw.cjs
+# Only the uniform cache is used here. Discard the other WebGPU entry points.
+case $(uname -s) in
+  Darwin) linker=-Wl,-dead_strip ;;
+  *) linker=-Wl,--gc-sections ;;
+esac
+"$cc" -std=gnu11 -O2 -ffunction-sections -fdata-sections "$linker" -I"$runtime" \
+  tests/constant-buffers.c -o "$work/uniforms"
+"$work/uniforms"
+node tests/file-cache.cjs
+"$cc" -std=gnu11 -O0 -I"$runtime" tests/thunk-dispatch.c -o "$work/dispatch"
+"$work/dispatch"
